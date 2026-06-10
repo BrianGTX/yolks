@@ -2,7 +2,7 @@
 ### GTXGaming Staff Tools ###
 #############################
 <#PSScriptInfo
-.VERSION 2.0.0
+.VERSION 1.9
 .GUID 8a9b0c1d-2e3f-4a5b-6c7d-8e9f0a1b2c3d
 .AUTHOR GTX Gaming
 .DESCRIPTION GTX Gaming Staff Tools with GUI
@@ -15,7 +15,7 @@
     WinForms GUI application for various staff tools.
     PS2EXE compatible - compile with: ps2exe StaffTool.ps1 StaffTool.exe -noConsole -requireAdmin
 .NOTES
-    Compile command: ps2exe .\StaffTool.ps1 .\StaffTool.exe -noConsole -requireAdmin -title "GTX Staff Tool" -version "2.0.0"
+    Compile command: ps2exe .\StaffTool.ps1 .\StaffTool.exe -noConsole -requireAdmin -title "GTX Staff Tool" -version "1.9"
 #>
 
 #region DevMod
@@ -33,6 +33,17 @@ $global:Location = $null
 $global:Region = $null
 $global:MaintType = $null
 $global:LocalVersion = "1.9"
+
+# ---------- Centralised paths / limits (single place to change machine layout) ----------
+$global:TCAdminDir     = "C:\Program Files\TCAdmin2\Monitor"
+$global:TCAUserPaths   = @("C:\TCAFiles\Users", "D:\TCAFiles\Users", "E:\TCAFiles\Users")
+$global:TCAGamesPaths  = @("C:\TCAFiles\Games", "D:\TCAFiles\Games")
+$global:ToolsDir       = "C:\ServerSystem\Tools"
+$global:MaxOutputLines = 5000
+
+# Background task state
+$global:TaskBusy    = $false
+$global:ActiveTasks = [System.Collections.ArrayList]@()
 
 # Update system configuration
 $global:TargetExePath      = $null  # Set after path detection
@@ -152,6 +163,25 @@ if ($global:IsCompiledExe) {
 
 # Update TargetExePath to always point to the required location
 $global:TargetExePath = $global:RequiredExePath
+
+# ---------- Single instance enforcement ----------
+$global:InstanceMutex = $null
+try {
+    $createdNew = $false
+    $global:InstanceMutex = New-Object System.Threading.Mutex($true, "Global\GTXStaffTool", ([ref]$createdNew))
+    if (-not $createdNew) {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [System.Windows.Forms.MessageBox]::Show(
+            "GTX Staff Tool is already running on this machine.",
+            "Already Running",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning
+        ) | Out-Null
+        exit
+    }
+} catch {
+    # Never block startup over mutex problems
+}
 #endregion
 
 #region Background Functions
@@ -416,6 +446,11 @@ function Write-OutputBox {
     try {
         $outputBox.Invoke([Action]{
             $outputBox.AppendText("$Message`r`n")
+            # Keep the output box from growing without bound in long sessions
+            if ($outputBox.Lines.Length -gt $global:MaxOutputLines) {
+                $keep = [int]($global:MaxOutputLines * 0.8)
+                $outputBox.Lines = $outputBox.Lines[($outputBox.Lines.Length - $keep)..($outputBox.Lines.Length - 1)]
+            }
             $outputBox.SelectionStart = $outputBox.Text.Length
             $outputBox.ScrollToCaret()
         })
@@ -441,12 +476,15 @@ function Start-BackgroundTask {
     $inputCollection = [System.Management.Automation.PSDataCollection[PSObject]]::new()
     $inputCollection.Complete()
     $handle = $ps.BeginInvoke($inputCollection, $outputCollection)
-    return @{
+    $task = @{
         PowerShell       = $ps
         Handle           = $handle
         Runspace         = $runspace
         OutputCollection = $outputCollection
     }
+    # Track so still-running tasks can be cleaned up when the form closes
+    [void]$global:ActiveTasks.Add($task)
+    return $task
 }
 
 function Stop-BackgroundTask {
@@ -464,6 +502,17 @@ function Stop-BackgroundTask {
             $Task.Runspace.Dispose()
         }
     } catch { }
+    try { $global:ActiveTasks.Remove($Task) } catch { }
+}
+
+function Test-TaskBusy {
+    # Returns $true (and tells the user) when a background task is still running.
+    # Stops two long-running tools fighting over the output box and status label.
+    if ($global:TaskBusy) {
+        Write-OutputBox "A task is already running - please wait for it to finish."
+        return $true
+    }
+    return $false
 }
 
 function Start-TaskOutputStream {
@@ -474,11 +523,13 @@ function Start-TaskOutputStream {
         [hashtable]$Task,
         [int]$Interval = 200,
         [string]$SuccessStatus = "Status: Idle",
-        [string]$ErrorPattern = "ERROR"
+        [string]$ErrorPattern = "ERROR",
+        [scriptblock]$OnComplete = $null
     )
     $streamTimer = New-Object System.Windows.Forms.Timer
     $streamTimer.Interval = $Interval
     $state = @{ LastLineCount = 0 }
+    $global:TaskBusy = $true
 
     $streamTimer.Add_Tick({
         $output = $Task.OutputCollection
@@ -500,6 +551,8 @@ function Start-TaskOutputStream {
                 Update-StatusLabel $SuccessStatus "Green"
             }
             Stop-BackgroundTask $Task
+            $global:TaskBusy = $false
+            if ($OnComplete) { & $OnComplete }
         }
     }.GetNewClosure())
 
@@ -570,6 +623,7 @@ $inputBox.Add_KeyDown({
 
 #region TCAOption Functions
 function TCAOption1 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Restarting Services..." "Orange"
     Write-OutputBox "Restarting TCAdmin Monitor & ServiceMan..."
 
@@ -616,6 +670,7 @@ function TCAOption1 {
 }
 
 function TCAOption2 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Restarting Monitor..." "Orange"
     Write-OutputBox "Restarting TCAdmin Monitor..."
 
@@ -646,6 +701,7 @@ function TCAOption2 {
 }
 
 function TCAOption3 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Restarting ServiceMan..." "Orange"
     Write-OutputBox "Restarting TCAdmin ServiceMan..."
 
@@ -676,11 +732,12 @@ function TCAOption3 {
 }
 
 function TCAOption4 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Starting Manual Mode..." "Orange"
     Write-OutputBox "Starting TCAdmin Monitor and ServiceMan Manually..."
 
-    $monitorExe = "C:\Program Files\TCAdmin2\Monitor\TCAdminMonitor.exe"
-    $serviceManExe = "C:\Program Files\TCAdmin2\Monitor\TCAdminServiceManager.exe"
+    $monitorExe = Join-Path $global:TCAdminDir "TCAdminMonitor.exe"
+    $serviceManExe = Join-Path $global:TCAdminDir "TCAdminServiceManager.exe"
 
     $task = Start-BackgroundTask -ScriptBlock {
         param($monitorPath, $serviceManPath)
@@ -726,10 +783,11 @@ function TCAOption4 {
 }
 
 function TCAOption5 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Starting Monitor Manually..." "Orange"
     Write-OutputBox "Starting TCAdmin Monitor Manually..."
 
-    $monitorExe = "C:\Program Files\TCAdmin2\Monitor\TCAdminMonitor.exe"
+    $monitorExe = Join-Path $global:TCAdminDir "TCAdminMonitor.exe"
 
     $task = Start-BackgroundTask -ScriptBlock {
         param($monitorPath)
@@ -758,10 +816,11 @@ function TCAOption5 {
 }
 
 function TCAOption6 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Starting ServiceMan Manually..." "Orange"
     Write-OutputBox "Starting TCAdmin ServiceMan Manually..."
 
-    $serviceManExe = "C:\Program Files\TCAdmin2\Monitor\TCAdminServiceManager.exe"
+    $serviceManExe = Join-Path $global:TCAdminDir "TCAdminServiceManager.exe"
 
     $task = Start-BackgroundTask -ScriptBlock {
         param($serviceManPath)
@@ -790,6 +849,7 @@ function TCAOption6 {
 }
 
 function TCAOption7 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Starting..." "Orange"
     Write-OutputBox "Updating TCAdmin"
     Request-Input "Enter the Version for the TCAdmin:" {
@@ -798,8 +858,9 @@ function TCAOption7 {
         Request-Confirmation "Do you want to proceed with the update to version: $version" {
             param($confirmed)
             if ($confirmed) {
-                $exePath = "C:\Program Files\TCAdmin2\Monitor\TCAdminUpdateTool.exe"
+                $exePath = Join-Path $global:TCAdminDir "TCAdminUpdateTool.exe"
                 Update-StatusLabel "Status: Running" "Orange"
+                $global:TaskBusy = $true
                 $task = Start-BackgroundTask -ScriptBlock {
                     param($exe, $ver)
                     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -814,16 +875,15 @@ function TCAOption7 {
                     $proc.StartInfo = $psi
                     $proc.Start() | Out-Null
 
-                    while (-not $proc.HasExited) {
-                        $line = $proc.StandardOutput.ReadLine()
-                        if ($line) { Write-Output $line }
-                    }
-                    # Drain remaining output
+                    # Drain stderr asynchronously - reading it only after exit can
+                    # deadlock if the process fills the stderr buffer first
+                    $errTask = $proc.StandardError.ReadToEndAsync()
                     while (-not $proc.StandardOutput.EndOfStream) {
                         $line = $proc.StandardOutput.ReadLine()
                         if ($line) { Write-Output $line }
                     }
-                    $errOutput = $proc.StandardError.ReadToEnd()
+                    $proc.WaitForExit()
+                    $errOutput = $errTask.Result
                     if ($errOutput) { Write-Output $errOutput }
                     $proc.Dispose()
                 } -ArgumentList $exePath, $version
@@ -850,6 +910,7 @@ function TCAOption7 {
                         $streamTimer.Dispose()
                         Update-StatusLabel "Status: Idle" "Green"
                         Stop-BackgroundTask $task
+                        $global:TaskBusy = $false
                     }
                 }.GetNewClosure())
                 $streamTimer.Start()
@@ -866,14 +927,16 @@ function TCAOption7 {
 function Invoke-LargeFileScan {
     # Shared implementation for the "Find Large X Files" maintenance options
     param([string]$Extension)
+    if (Test-TaskBusy) { return }
 
     $extUpper = $Extension.ToUpper()
     Update-StatusLabel "Status: Scanning for large $extUpper files..." "Orange"
     Write-OutputBox "Scanning for large $Extension files..."
+    $global:TaskBusy = $true
 
     $task = Start-BackgroundTask -ScriptBlock {
-        param($Extension)
-        $paths = @("C:\TCAFiles\Users\", "D:\TCAFiles\Users\")
+        param($Extension, $userPaths)
+        $paths = $userPaths
         $limit = 85715200  # ~81.7 MB
         $results = @()
         $largeCount = 0
@@ -897,7 +960,7 @@ function Invoke-LargeFileScan {
         }
 
         return $results
-    } -ArgumentList $Extension
+    } -ArgumentList $Extension, $global:TCAUserPaths
 
     $streamTimer = New-Object System.Windows.Forms.Timer
     $streamTimer.Interval = 200
@@ -916,6 +979,7 @@ function Invoke-LargeFileScan {
             }
             Update-StatusLabel "Status: Idle" "Green"
             Stop-BackgroundTask $task
+            $global:TaskBusy = $false
         }
     }.GetNewClosure())
 
@@ -924,10 +988,8 @@ function Invoke-LargeFileScan {
 
 
 function MaintOption4 {
-    $folders = @(
-        "C:\TCAFiles\Users",
-        "D:\TCAFiles\Users"
-    )
+    if (Test-TaskBusy) { return }
+    $folders = $global:TCAUserPaths
     $windirstat = "C:\Program Files\WinDirStat\windirstat.exe"
 
     Write-OutputBox "Starting WinDirStat check..."
@@ -936,6 +998,7 @@ function MaintOption4 {
     if (-not (Test-Path $windirstat)) {
         Write-OutputBox "WinDirStat not found. Installing via Chocolatey..."
         Update-StatusLabel "Status: Installing WinDirStat..." "Orange"
+        $global:TaskBusy = $true
 
         $task = Start-BackgroundTask -ScriptBlock {
             try {
@@ -957,6 +1020,7 @@ function MaintOption4 {
                 $result = $task.OutputCollection
                 Write-OutputBox ($result -join "`r`n")
                 Stop-BackgroundTask $task
+                $global:TaskBusy = $false
 
                 # Check if installed now
                 if (Test-Path $windirstat) {
@@ -987,10 +1051,13 @@ function MaintOption4 {
 }
 
 function MaintOption5 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Running Maintenance..." "Orange"
     Write-OutputBox "Starting Maintenance cleanup..."
 
     $task = Start-BackgroundTask -ScriptBlock {
+        param($userFolders, $gamesFolders)
+
         function SafeRemove {
             param($path)
             if ($path -and (Test-Path $path)) {
@@ -1003,8 +1070,6 @@ function MaintOption5 {
             }
         }
 
-        $userFolders = @("C:\TCAFiles\Users", "D:\TCAFiles\Users")
-        $gamesFolders = @("C:\TCAFiles\Games", "D:\TCAFiles\Games")
         $tempFolders = @("C:\Temp", "C:\Windows\Temp", "$env:LOCALAPPDATA\Temp")
         $downloadsFolder = "C:\Users\Administrator\Downloads"
         $recentItems = "C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Recent Items"
@@ -1080,12 +1145,13 @@ function MaintOption5 {
         }
 
         Write-Output "Maintenance Complete"
-    }
+    } -ArgumentList $global:TCAUserPaths, $global:TCAGamesPaths
 
     Start-TaskOutputStream -Task $task -Interval 500 -SuccessStatus "Status: Maintenance Complete" -ErrorPattern "ERROR:"
 }
 
 function MaintOption6 {
+    if (Test-TaskBusy) { return }
     # Kill processes by TCAdmin Service ID
     Update-StatusLabel "Status: Scanning drives..." "Orange"
     Write-OutputBox "Scanning for TCAFiles\Users folders on all drives..."
@@ -1118,8 +1184,9 @@ function MaintOption6 {
     Request-Input "Enter the TCAdmin Service ID to kill processes for:" {
         param($ServiceID)
 
-        if ([string]::IsNullOrWhiteSpace($ServiceID)) {
-            Write-OutputBox "Service ID cannot be empty."
+        $ServiceID = "$ServiceID".Trim()
+        if ($ServiceID -notmatch '^\d+$') {
+            Write-OutputBox "Service ID must be a number (e.g. 3881573)."
             Update-StatusLabel "Status: Error" "Red"
             return
         }
@@ -1131,7 +1198,7 @@ function MaintOption6 {
         $pathsToSearch = $script:tcaPathsString
 
         $task = Start-BackgroundTask -ScriptBlock {
-            param($pathsString, $ServiceID)
+            param($pathsString, $ServiceID, $toolsDir)
             $foundPaths = @()
 
             # Split the paths string back into array
@@ -1198,8 +1265,8 @@ function MaintOption6 {
             # exe path / command line checks never match them)
             $handleExe = $null
             $handleCandidates = @(
-                "C:\ServerSystem\Tools\handle64.exe",
-                "C:\ServerSystem\Tools\handle.exe",
+                (Join-Path $toolsDir "handle64.exe"),
+                (Join-Path $toolsDir "handle.exe"),
                 "C:\Program Files\Sysinternals\handle64.exe"
             )
             foreach ($candidate in $handleCandidates) {
@@ -1207,12 +1274,12 @@ function MaintOption6 {
             }
             if (-not $handleExe) {
                 try {
-                    if (-not (Test-Path "C:\ServerSystem\Tools")) {
-                        New-Item -Path "C:\ServerSystem\Tools" -ItemType Directory -Force | Out-Null
+                    if (-not (Test-Path $toolsDir)) {
+                        New-Item -Path $toolsDir -ItemType Directory -Force | Out-Null
                     }
                     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-                    Invoke-WebRequest -Uri "https://live.sysinternals.com/handle64.exe" -OutFile "C:\ServerSystem\Tools\handle64.exe" -UseBasicParsing -TimeoutSec 30
-                    $handleExe = "C:\ServerSystem\Tools\handle64.exe"
+                    Invoke-WebRequest -Uri "https://live.sysinternals.com/handle64.exe" -OutFile (Join-Path $toolsDir "handle64.exe") -UseBasicParsing -TimeoutSec 30
+                    $handleExe = Join-Path $toolsDir "handle64.exe"
                     Write-Output "Downloaded Sysinternals handle64.exe for open-handle detection."
                 } catch {
                     Write-Output "Note: handle64.exe unavailable - skipping open-handle detection."
@@ -1325,13 +1392,14 @@ function MaintOption6 {
             } catch {
                 Write-Output "ERROR during service restart: $($_.Exception.Message)"
             }
-        } -ArgumentList $pathsToSearch, $ServiceID
+        } -ArgumentList $pathsToSearch, $ServiceID, $global:ToolsDir
 
         Start-TaskOutputStream -Task $task -Interval 300 -SuccessStatus "Status: Process kill complete" -ErrorPattern "ERROR during"
     }
 }
 
 function MaintOption7 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Restarting Zabbix Agent..." "Orange"
     Write-OutputBox "Restarting Zabbix Agent..."
 
@@ -1377,6 +1445,7 @@ function MaintOption7 {
 
 #region Steam Functions
 function SteamOption1 {
+    if (Test-TaskBusy) { return }
     Write-OutputBox "Starting SteamCMD server update..."
     Update-StatusLabel "Status: Awaiting Server ID..." "Orange"
 
@@ -1410,7 +1479,7 @@ function SteamOption1 {
             $global:ClientFolder = $ClientFolder
             Update-StatusLabel "Status: Running SteamCMD..." "Orange"
 
-            $SteamCmdPath = "C:\Program Files\TCAdmin2\Monitor\Tools\SteamCmd\steamcmd.exe"
+            $SteamCmdPath = Join-Path $global:TCAdminDir "Tools\SteamCmd\steamcmd.exe"
 
             if (-not (Test-Path $SteamCmdPath)) {
                 Write-OutputBox "ERROR: SteamCMD not found at $SteamCmdPath"
@@ -1424,6 +1493,7 @@ function SteamOption1 {
 
             $argString = "+force_install_dir `"$($global:ClientFolder)`" +login anonymous +app_update $($global:ServerID) validate +quit"
             Write-OutputBox "Running SteamCMD with arguments: $argString"
+            $global:TaskBusy = $true
 
             $process = Start-Process -FilePath $SteamCmdPath `
                               -ArgumentList $argString `
@@ -1477,6 +1547,7 @@ function SteamOption1 {
 
                     Update-StatusLabel "Status: SteamCMD Complete" "Green"
                     Write-OutputBox "SteamCMD finished."
+                    $global:TaskBusy = $false
 
                     Remove-Item $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
                     try { $process.Dispose() } catch {}
@@ -1489,6 +1560,7 @@ function SteamOption1 {
 }
 
 function SteamOption2 {
+    if (Test-TaskBusy) { return }
     Write-OutputBox "Starting Workshop mod download..."
     Update-StatusLabel "Status: Awaiting App ID..." "Orange"
 
@@ -1518,7 +1590,7 @@ function SteamOption2 {
             $global:ModID = $ModID
             Update-StatusLabel "Status: Running SteamCMD..." "Orange"
 
-            $SteamCmdPath = "C:\Program Files\TCAdmin2\Monitor\Tools\SteamCmd\steamcmd.exe"
+            $SteamCmdPath = Join-Path $global:TCAdminDir "Tools\SteamCmd\steamcmd.exe"
 
             if (-not (Test-Path $SteamCmdPath)) {
                 Write-OutputBox "ERROR: SteamCMD not found at $SteamCmdPath"
@@ -1531,6 +1603,7 @@ function SteamOption2 {
 
             $argString = "+login anonymous +workshop_download_item $($global:AppID) $($global:ModID) +quit"
             Write-OutputBox "Running SteamCMD with arguments: $argString"
+            $global:TaskBusy = $true
 
             $process = Start-Process -FilePath $SteamCmdPath `
                               -ArgumentList $argString `
@@ -1581,6 +1654,7 @@ function SteamOption2 {
 
                     Update-StatusLabel "Status: Workshop Download Complete" "Green"
                     Write-OutputBox "SteamCMD workshop download finished."
+                    $global:TaskBusy = $false
 
                     Remove-Item $stdoutFile, $stderrFile -Force -ErrorAction SilentlyContinue
                     try { $process.Dispose() } catch {}
@@ -1595,6 +1669,7 @@ function SteamOption2 {
 
 #region Sync Functions
 function SyncOption1 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Starting Syncthing Setup..." "Orange"
     Write-OutputBox "Starting Syncthing Setup..."
 
@@ -1632,52 +1707,10 @@ function SyncOption1 {
 
                 Update-StatusLabel "Status: Installing Syncthing..." "Orange"
 
-                # Location-based passwords (base64 encoded)
-                $locationPasswords = @{
-                    "London"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBTAEgA"
-                    "Dallas"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBVAFMA"
-                    "GTXLondon"  = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBHAFQA"
-                    "ZareLondon" = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBaAEEA"
-                    "Paris"      = "NQA2ADgAQwA1ADIANgA4ADUANwBTAEQARgBXAEUAJAAkAEAARwBzAGEAcwBxAGQAJABFAFUA"
-                    "Germany"    = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBEAEUA"
-                    "Amsterdam"  = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBBAE0A"
-                    "Poland"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBQAE8A"
-                    "Sweden"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBTAEUA"
-                    "Finland"    = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBGAEkA"
-                    "NewYork"    = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBOAFkA"
-                    "LosAngeles" = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBMAEEA"
-                    "Miami"      = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBVAFMA"
-                    "Charlotte"  = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBOAFkA"
-                    "Oregon"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBMAEEA"
-                    "Chicago"    = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBDAEgA"
-                    "Denver"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBVAFMA"
-                    "Ashburn"    = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBOAFkA"
-                    "Quebec"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBDAEEA"
-                    "Vancouver"  = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBDAEEA"
-                    "Singapore"  = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBTAFAA"
-                    "Japan"      = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBKAFAA"
-                    "Thailand"   = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBUAEgA"
-                    "Sydney"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBBAFUA"
-                    "India"      = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBJAE4A"
-                    "Brazil"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBCAEEA"
-                    "Spain"      = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBNAEEA"
-                    "Russia"     = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBSAFUA"
-                    "China"      = "NQA2ADgAQwA4ADIAYQBVAG0AZgB6ADUAeABSAFgAJABnAGEANwA0AEAAJQBIAEsA"
-                    "Reseller"   = "NQA2ADcANwAzAEYANgA0ADMANQA0ADMANQAmACYAJABAAHMAZABmAEAAQAAlAEAA"
-                    "Dev"        = "NABlADkAMgB2AEAAcQA0AEwAbQA="
-                }
-
-                if (-not $locationPasswords.ContainsKey($global:Location)) {
-                    Write-OutputBox "Unknown location: $($global:Location)"
-                    Update-StatusLabel "Status: Error" "Red"
-                    return
-                }
-
-                $Pass = [System.Text.Encoding]::Unicode.GetString([System.Convert]::FromBase64String($locationPasswords[$global:Location]))
                 $machineParam = $global:Machine
 
                 $task = Start-BackgroundTask -ScriptBlock {
-                    param($MachineParam, $PassParam)
+                    param($MachineParam, $LocationParam, $ApiUrl, $Token)
 
                     function WriteStep {
                         param($msg)
@@ -1692,6 +1725,27 @@ function SyncOption1 {
                                 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
                             }
                         } catch {}
+
+                        # Fetch the scheduled-task password from the API (same endpoint as maintenance install)
+                        WriteStep "Fetching scheduled task password from API..."
+                        $PassParam = $null
+                        try {
+                            $apiResponse = Invoke-RestMethod -Uri "$ApiUrl/api/password?location=$LocationParam" `
+                                -Headers @{ Authorization = "Bearer $Token" } -TimeoutSec 30 -ErrorAction Stop
+                            try {
+                                $PassParam = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($apiResponse.password))
+                            } catch {
+                                $PassParam = $apiResponse.password
+                            }
+                        } catch {
+                            WriteStep "ERROR: Failed to fetch password from API: $($_.Exception.Message)"
+                            return
+                        }
+                        if ([string]::IsNullOrEmpty($PassParam)) {
+                            WriteStep "ERROR: API returned an empty password for location '$LocationParam'."
+                            return
+                        }
+                        WriteStep "Password retrieved from API."
 
                         WriteStep "Downloading Syncthing..."
                         $latestRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/syncthing/syncthing/releases/latest"
@@ -1800,30 +1854,9 @@ function SyncOption1 {
                     } catch {
                         WriteStep "ERROR: $($_.Exception.Message)"
                     }
-                } -ArgumentList $machineParam, $Pass
+                } -ArgumentList $machineParam, $global:Location, $global:UpdateApiUrl, $global:UpdateToken
 
-                $streamTimer = New-Object System.Windows.Forms.Timer
-                $streamTimer.Interval = 300
-                $state = @{ LastLineCount = 0 }
-
-                $streamTimer.Add_Tick({
-                    $output = $task.OutputCollection
-                    if ($output.Count -gt $state.LastLineCount) {
-                        for ($i = $state.LastLineCount; $i -lt $output.Count; $i++) {
-                            Write-OutputBox "$($output[$i])"
-                        }
-                        $state.LastLineCount = $output.Count
-                    }
-
-                    if ($task.Handle.IsCompleted) {
-                        $streamTimer.Stop()
-                        $streamTimer.Dispose()
-                        Update-StatusLabel "Status: Syncthing Setup Complete" "Green"
-                        Stop-BackgroundTask $task
-                    }
-                }.GetNewClosure())
-
-                $streamTimer.Start()
+                Start-TaskOutputStream -Task $task -Interval 300 -SuccessStatus "Status: Syncthing Setup Complete" -ErrorPattern "ERROR:"
             }
         }
     }
@@ -1943,6 +1976,7 @@ function SyncOption5 {
 
 #region Compress Functions
 function CompressOption1 {
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Awaiting folder path..." "Orange"
 
     Request-Input "Enter the full path of the folder to compress:" {
@@ -1972,9 +2006,9 @@ function CompressOption1 {
         Update-StatusLabel "Status: Compressing..." "Orange"
 
         $task = Start-BackgroundTask -ScriptBlock {
-            param($SourceFolder, $zipPath)
+            param($SourceFolder, $zipPath, $toolsDir)
 
-            $sevenZip = "C:\ServerSystem\Tools\7za.exe"
+            $sevenZip = Join-Path $toolsDir "7za.exe"
             if (-not (Test-Path $sevenZip)) {
                 # Try alternative paths
                 $altPaths = @(
@@ -2010,20 +2044,24 @@ function CompressOption1 {
             $proc.StartInfo = $psi
             $proc.Start() | Out-Null
 
-            while (-not $proc.HasExited) {
-                $line = $proc.StandardOutput.ReadLine()
-                if ($line) { Write-Output $line }
-                Start-Sleep -Milliseconds 100
-            }
-
-            # Get remaining output
+            # Drain stderr asynchronously - reading it only after exit can
+            # deadlock if 7-Zip fills the stderr buffer first
+            $errTask = $proc.StandardError.ReadToEndAsync()
             while (-not $proc.StandardOutput.EndOfStream) {
                 $line = $proc.StandardOutput.ReadLine()
                 if ($line) { Write-Output $line }
             }
+            $proc.WaitForExit()
+            $errOutput = $errTask.Result
+            if ($errOutput) { Write-Output $errOutput }
 
-            Write-Output "Compression complete: $zipPath"
-        } -ArgumentList $SourceFolder, $zipPath
+            if ($proc.ExitCode -ne 0) {
+                Write-Output "ERROR: 7-Zip exited with code $($proc.ExitCode)"
+            } else {
+                Write-Output "Compression complete: $zipPath"
+            }
+            $proc.Dispose()
+        } -ArgumentList $SourceFolder, $zipPath, $global:ToolsDir
 
         Start-TaskOutputStream -Task $task -Interval 300 -SuccessStatus "Status: Compression Complete"
     }
@@ -2050,6 +2088,7 @@ function RebootOption1 {
 }
 
 function RebootOption2 {
+    if (Test-TaskBusy) { return }
     Request-Confirmation "Are you sure you want to SAFELY restart the machine?`nThis will stop all game servers first." {
         param($confirmed)
         if (-not $confirmed) {
@@ -2061,95 +2100,85 @@ function RebootOption2 {
         Update-StatusLabel "Status: Stopping servers..." "Orange"
         Write-OutputBox "Starting safe reboot sequence..."
 
-        $Paths = @("C:\TCAFiles\Users", "D:\TCAFiles\Users", "E:\TCAFiles\Users")
-        $script:serversToStop = [System.Collections.ArrayList]@()
-        $script:TotalStopped = 0
+        # Runs in a background task: stopping a server can take up to 90 seconds,
+        # which froze the UI when it ran on a WinForms timer tick
+        $task = Start-BackgroundTask -ScriptBlock {
+            param($userPathsString, $tcadminDir, $infoDir)
 
-        # Scan for running servers
-        Write-OutputBox "Scanning paths for running servers..."
-        foreach ($Path in $Paths) {
-            if (Test-Path $Path) {
-                Get-ChildItem -Directory -Path $Path -ErrorAction SilentlyContinue | ForEach-Object {
-                    Get-ChildItem -Directory -Path $_.FullName -ErrorAction SilentlyContinue | ForEach-Object {
-                        $serviceId = $_.BaseName
-                        $serviceDir = "C:\Program Files\TCAdmin2\Monitor\Services\$serviceId"
-                        $startedFile = Join-Path $serviceDir "STARTED"
-                        if (Test-Path $startedFile) {
-                            [void]$script:serversToStop.Add(@{ ServiceID = $serviceId; ServiceDir = $serviceDir })
-                            Write-OutputBox "Server detected: $serviceId"
+            $Paths = $userPathsString -split '\|'
+            $serversToStop = New-Object System.Collections.ArrayList
+
+            Write-Output "Scanning paths for running servers..."
+            foreach ($Path in $Paths) {
+                if (Test-Path $Path) {
+                    Get-ChildItem -Directory -Path $Path -ErrorAction SilentlyContinue | ForEach-Object {
+                        Get-ChildItem -Directory -Path $_.FullName -ErrorAction SilentlyContinue | ForEach-Object {
+                            $serviceId = $_.BaseName
+                            $serviceDir = Join-Path $tcadminDir "Services\$serviceId"
+                            $startedFile = Join-Path $serviceDir "STARTED"
+                            if (Test-Path $startedFile) {
+                                [void]$serversToStop.Add(@{ ServiceID = $serviceId; ServiceDir = $serviceDir })
+                                Write-Output "Server detected: $serviceId"
+                            }
                         }
                     }
                 }
             }
-        }
 
-        $script:TotalToStop = $script:serversToStop.Count
-
-        if ($script:TotalToStop -eq 0) {
-            Write-OutputBox "No running servers detected. Proceeding with reboot..."
-            Update-StatusLabel "Status: Rebooting..." "Orange"
-            Shutdown /r /t 0
-            return
-        }
-
-        Write-OutputBox "Total servers to stop: $($script:TotalToStop)"
-
-        $streamTimer = New-Object System.Windows.Forms.Timer
-        $streamTimer.Interval = 500
-
-        $streamTimer.Add_Tick({
-            if ($script:serversToStop.Count -gt 0) {
-                $server = $script:serversToStop[0]
-                $script:serversToStop.RemoveAt(0)
-
-                $serviceId = $server["ServiceID"]
-                $serviceDir = $server["ServiceDir"]
-
-                Write-OutputBox "Stopping server: $serviceId"
-
-                # Create restart marker
-                New-Item -Path $serviceDir -Name "STARTED_REBOOT" -ItemType File -Force -ErrorAction SilentlyContinue | Out-Null
-
-                try {
-                    $tcaBrowser = "C:\Program Files\TCAdmin2\Monitor\TCAdminServiceBrowser.exe"
-                    if (Test-Path $tcaBrowser) {
-                        $process = Start-Process -FilePath $tcaBrowser `
-                                                -ArgumentList "-service=$serviceId", "-command=stop" `
-                                                -PassThru -NoNewWindow
-                        $timeout = 90
-                        if (-not $process.WaitForExit($timeout * 1000)) {
-                            Write-OutputBox "Service $serviceId did not stop within $timeout seconds. Killing process..."
-                            $process.Kill()
-                        }
-                    }
-
-                    $script:TotalStopped++
-                    Write-OutputBox "Stopped server: $serviceId ($($script:TotalStopped)/$($script:TotalToStop))"
-                } catch {
-                    Write-OutputBox "ERROR stopping server ${serviceId}: $($_.Exception.Message)"
-                }
+            $total = $serversToStop.Count
+            if ($total -eq 0) {
+                Write-Output "No running servers detected. Proceeding with reboot..."
             } else {
-                $streamTimer.Stop()
-                $streamTimer.Dispose()
+                Write-Output "Total servers to stop: $total"
+                $stopped = 0
+                $tcaBrowser = Join-Path $tcadminDir "TCAdminServiceBrowser.exe"
 
-                Write-OutputBox "All servers stopped. Stopping TCA services..."
+                foreach ($server in $serversToStop) {
+                    $serviceId = $server.ServiceID
+                    $serviceDir = $server.ServiceDir
+
+                    Write-Output "Stopping server: $serviceId"
+
+                    # Create restart marker
+                    New-Item -Path $serviceDir -Name "STARTED_REBOOT" -ItemType File -Force -ErrorAction SilentlyContinue | Out-Null
+
+                    try {
+                        if (Test-Path $tcaBrowser) {
+                            $process = Start-Process -FilePath $tcaBrowser `
+                                                    -ArgumentList "-service=$serviceId", "-command=stop" `
+                                                    -PassThru -NoNewWindow
+                            $timeout = 90
+                            if (-not $process.WaitForExit($timeout * 1000)) {
+                                Write-Output "Service $serviceId did not stop within $timeout seconds. Killing process..."
+                                $process.Kill()
+                            }
+                        } else {
+                            Write-Output "WARNING: TCAdminServiceBrowser.exe not found - cannot stop $serviceId gracefully."
+                        }
+
+                        $stopped++
+                        Write-Output "Stopped server: $serviceId ($stopped/$total)"
+                    } catch {
+                        Write-Output "ERROR stopping server ${serviceId}: $($_.Exception.Message)"
+                    }
+                }
+
+                Write-Output "All servers stopped. Stopping TCA services..."
                 Stop-Service -Name "TCA2Monitor" -Force -ErrorAction SilentlyContinue -Confirm:$false -WarningAction SilentlyContinue
                 Stop-Service -Name "TCA2ServiceMan" -Force -ErrorAction SilentlyContinue -Confirm:$false -WarningAction SilentlyContinue
 
-                Write-OutputBox "Writing restart flag..."
-                $infoDir = "C:\ServerSystem\Scripts\Info"
+                Write-Output "Writing restart flag..."
                 if (-not (Test-Path $infoDir)) {
                     New-Item -Path $infoDir -ItemType Directory -Force | Out-Null
                 }
                 New-Item -ItemType File -Path "$infoDir\RestartEnabled" -Force | Out-Null
-
-                Write-OutputBox "Initiating system reboot..."
-                Update-StatusLabel "Status: Rebooting..." "Orange"
-                Shutdown /r /t 0
             }
-        }.GetNewClosure())
 
-        $streamTimer.Start()
+            Write-Output "Initiating system reboot..."
+            shutdown /r /t 0
+        } -ArgumentList ($global:TCAUserPaths -join '|'), $global:TCAdminDir, "C:\ServerSystem\Scripts\Info"
+
+        Start-TaskOutputStream -Task $task -Interval 300 -SuccessStatus "Status: Rebooting..."
     }
 }
 #endregion
@@ -2236,6 +2265,7 @@ function Get-LatestAndDownload {
 
 function Invoke-SelfUpdate {
     param([switch]$Manual)
+    if (Test-TaskBusy) { return }
     Update-StatusLabel "Status: Checking for updates..." "Orange"
     Write-OutputBox "Checking for updates (target: $($global:DownloadFileName))..."
     # Use temp path for download
@@ -2255,7 +2285,13 @@ function Invoke-SelfUpdate {
         return
     }
     $remoteVersion = $dl.Version
-    $isNewer = ($remoteVersion -ne $global:LocalVersion)
+    $isNewer = $false
+    try {
+        $isNewer = [version]$remoteVersion -gt [version]$global:LocalVersion
+    } catch {
+        # Fall back to plain inequality if either version string is non-numeric
+        $isNewer = ($remoteVersion -ne $global:LocalVersion)
+    }
     if (-not $isNewer) {
         Write-OutputBox "No newer version found. Local: $($global:LocalVersion) Remote: $remoteVersion"
         Update-StatusLabel "Status: Up-to-date" "Green"
@@ -2433,7 +2469,12 @@ function Invoke-StartupUpdateCheck {
         }
 
         $remoteVersion = $resp.Version
-        if (-not $remoteVersion -or $remoteVersion -eq $global:LocalVersion) {
+        $isNewer = $false
+        if ($remoteVersion) {
+            try { $isNewer = [version]$remoteVersion -gt [version]$global:LocalVersion }
+            catch { $isNewer = ($remoteVersion -ne $global:LocalVersion) }
+        }
+        if (-not $isNewer) {
             & $setStatus "Up to date (v$($global:LocalVersion))"
             Start-Sleep -Milliseconds 500
             $splash.Close(); $splash.Dispose()
@@ -2474,6 +2515,7 @@ function Invoke-StartupUpdateCheck {
 
 # ---------- Install Maintenance Function ----------
 function Run-MaintenanceInstall {
+    if (Test-TaskBusy) { return }
     $maintType = $global:MaintType
     Request-Confirmation "Run $maintType Maintenance for location '$($global:Location)'?" {
         param($confirmed)
@@ -2634,35 +2676,7 @@ function Run-MaintenanceInstall {
             Write-Output "Maintenance installation complete."
         } -ArgumentList @($loc, $apiUrl, $token, $maintType)
 
-        $streamTimer = New-Object System.Windows.Forms.Timer
-        $streamTimer.Interval = 200
-        $state = @{ LastLineCount = 0 }
-
-        $streamTimer.Add_Tick({
-            $output = $task.OutputCollection
-            if ($output.Count -gt $state.LastLineCount) {
-                for ($i = $state.LastLineCount; $i -lt $output.Count; $i++) {
-                    Write-OutputBox "$($output[$i])"
-                }
-                $state.LastLineCount = $output.Count
-            }
-
-            if ($task.Handle.IsCompleted) {
-                $streamTimer.Stop()
-                $streamTimer.Dispose()
-
-                $allText = ($output | ForEach-Object { "$_" }) -join "`n"
-                if ($allText -match "ERROR|FAILED") {
-                    Update-StatusLabel "Status: Maintenance Completed with Errors" "Red"
-                } else {
-                    Update-StatusLabel "Status: Maintenance Complete" "Green"
-                }
-                Stop-BackgroundTask $task
-                Show-MainMenu
-            }
-        }.GetNewClosure())
-
-        $streamTimer.Start()
+        Start-TaskOutputStream -Task $task -SuccessStatus "Status: Maintenance Complete" -ErrorPattern "ERROR|FAILED" -OnComplete { Show-MainMenu }
     }
 }
 #endregion
@@ -2670,7 +2684,16 @@ function Run-MaintenanceInstall {
 #region Menu System
 function Show-MenuPanel {
     param([string]$Title, [array]$Buttons)
-    $menuPanel.Controls.Clear() | Out-Null
+
+    # Abandon any pending input prompt so a stale callback can't fire later
+    $global:CurrentInputCallback = $null
+
+    # Dispose replaced controls - Controls.Clear() alone leaks window handles over time
+    while ($menuPanel.Controls.Count -gt 0) {
+        $old = $menuPanel.Controls[0]
+        $menuPanel.Controls.RemoveAt(0)
+        $old.Dispose()
+    }
 
     $layout = New-Object Windows.Forms.TableLayoutPanel
     $layout.Dock = "Fill"
@@ -2704,15 +2727,10 @@ function Show-MenuPanel {
 
     # Apply dark scrollbar to menu panel
     try {
-        if ([System.Management.Automation.PSTypeName]'DarkModeHelper') {
+        if (([System.Management.Automation.PSTypeName]'DarkModeHelper').Type) {
             [DarkModeHelper]::EnableDarkMode($panel.Handle)
         }
     } catch {}
-
-    # ToolTip
-    $menuToolTip = New-Object System.Windows.Forms.ToolTip
-    $menuToolTip.BackColor = $script:ThemeColors.InputBg
-    $menuToolTip.ForeColor = $script:ThemeColors.TextPrimary
 
     foreach ($b in $Buttons) {
         $btn = New-Object Windows.Forms.Button
@@ -2733,8 +2751,8 @@ function Show-MenuPanel {
         $btn.TextAlign = "MiddleLeft"
         $btn.Padding = New-Object Windows.Forms.Padding(10,0,0,0)
 
-        if ($b.PSObject.Properties.Match("Tooltip")) {
-            $menuToolTip.SetToolTip($btn, $b.Tooltip)
+        if ($b.Tooltip) {
+            $toolTip.SetToolTip($btn, $b.Tooltip)
         }
         $btn.Add_Click($b.Action)
         [void]$panel.Controls.Add($btn)
@@ -2912,8 +2930,22 @@ try {
     # Dark mode not available
 }
 
+# Stop any still-running background tasks when the window closes
+$form.Add_FormClosing({
+    foreach ($t in @($global:ActiveTasks)) {
+        Stop-BackgroundTask $t
+    }
+})
+
 # Show the form
 $form.ShowDialog() | Out-Null
+
+try {
+    if ($global:InstanceMutex) {
+        $global:InstanceMutex.ReleaseMutex()
+        $global:InstanceMutex.Dispose()
+    }
+} catch {}
 
 Write-Log "Application exit."
 #endregion
